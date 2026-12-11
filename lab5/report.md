@@ -25,7 +25,7 @@
 
 ## 二、实验环境
 
-目标架构为 RISC-V RV64，uCore 内核运行于 QEMU `virt` 虚拟机的 S 态，用户程序运行于 U 态。基础运行和自动评分在 WSL 2 的 Ubuntu 24.04.4 LTS 中复核，使用 `riscv64-unknown-elf-gcc` 13.2.0、QEMU 4.1.1 和 `gdb-multiarch` 15.1。小组三终端调试手册使用带调试符号的 QEMU 8.2.2。本报告的双 GDB 实测使用本机带调试符号的 QEMU 4.1.1，两个 GDB 分别观察宿主模拟器和客户机。
+目标架构为 RISC-V RV64，uCore 内核运行于 QEMU `virt` 虚拟机的 S 态，用户程序运行于 U 态。基础运行和自动评分在 WSL 2 的 Ubuntu 24.04.4 LTS 中复核，使用 `riscv64-unknown-elf-gcc` 13.2.0、QEMU 4.1.1 和 `gdb-multiarch` 15.1。归档的双 GDB 原始日志使用带调试符号的 QEMU 8.2.2，本报告中的双 GDB 截图来自 QEMU 4.1.1 复测。两次调试都分别观察宿主模拟器和客户机。
 
 | 成员 | AI 编程工具 | 底层模型 | 备注 |
 |---|---|---|---|
@@ -163,13 +163,33 @@ hello main → getpid → 用户 sys_getpid → ecall
 
 #### QEMU 源码与 TCG
 
-以下源码链接用于对照 QEMU 8.2.2 的实现。本机 4.1.1 的断点位置、调用栈和寄存器值见实测截图。
+以下源码链接用于对照 QEMU 8.2.2 的实现。两次实验的断点位置、调用栈和寄存器值见下文的日志摘录与复测截图。
 
 - **进入 S 态。** RISC-V 解码器识别 `ecall` 后进入 `trans_ecall`，生成更新客户机 PC 和调用异常 helper 的 TCG 操作。生成代码运行时，异常退出当前 TB，CPU 执行循环再进入 `riscv_cpu_do_interrupt`。对于委托给 S 态的 U 态环境调用，QEMU 保存 `sepc`，写 `scause=8`，保存原特权级和中断使能状态，再从 `stvec` 确定异常入口并切到 S 态。宿主断点可按 `cs->exception_index == 8` 过滤目标异常。 [指令翻译](https://github.com/qemu/qemu/blob/v8.2.2/target/riscv/insn_trans/trans_privileged.c.inc) · [异常生成](https://github.com/qemu/qemu/blob/v8.2.2/target/riscv/translate.c) · [异常处理](https://raw.githubusercontent.com/qemu/qemu/v8.2.2/target/riscv/cpu_helper.c)
 - **返回 U 态。** `trans_sret` 生成对 `helper_sret` 的调用并结束当前 TB。helper 读取 `sepc` 与 `SPP`，按 `SPIE` 恢复 `SIE`，更新相关状态位，并调用 `riscv_cpu_set_mode`。返回的目标地址写入客户机 PC，QEMU 据新的 PC 和特权状态选择后续 TB。`helper_sret` 入口可按 `SPP=0` 过滤，观察 `priv` 从 1 恢复为 0。 [返回指令翻译](https://github.com/qemu/qemu/blob/v8.2.2/target/riscv/insn_trans/trans_privileged.c.inc) · [helper_sret](https://github.com/qemu/qemu/blob/v8.2.2/target/riscv/op_helper.c)
 - **与 Lab 2 的关系。** 两次实验都借助 QEMU 的 TCG 执行客户机指令。Lab 2 的观测点是访存遇到 TLB 未命中后进行的地址翻译，Lab 5 的观测点是解码和执行特权控制流指令后发生的状态变化。TB 保存翻译时依赖的 CPU 状态，特权级改变后需要按新状态查找或生成 TB。 [QEMU TCG 文档](https://www.qemu.org/docs/master/devel/tcg.html)
 
-#### 已有观察与排查
+#### QEMU 8.2.2 原始调试记录
+
+小组归档 `Lab5实验日志` 保存了完整单步和简短演示两次记录。完整记录由 `double-gdb-host.log`、`double-gdb-guest.log` 和 `double-gdb-qemu.log` 组成。
+
+| 步骤 | 日志中的操作与观察 |
+|---|---|
+| 定位客户机系统调用 | 加载 `obj/__user_hello.out` 后反汇编 `sys_getpid`，在 `0x800094` 的 `ecall` 处读到 `a0=0x12`。 |
+| 跟踪宿主异常入口 | 在 `riscv_cpu_do_interrupt` 设置 `cs->exception_index == 8` 的条件断点。入口处 `priv=0`，执行 `finish` 后 `priv=1`、`scause=0x8`、`sepc=0x800094`，客户机 PC 进入 `__alltraps`。 |
+| 核查客户机分发和现场恢复 | 在内核 `syscall` 处读到 `current->pid=2` 与 `current->tf->gpr.a0=0x12`。逐条单步经过 `RESTORE_ALL`，观察 `sstatus`、`sepc`、`sscratch`、`a0` 和最后的 `sp` 恢复。 |
+| 跟踪宿主返回及客户机返回点 | 在 `helper_sret` 入口读到 `priv=1`、`sepc=0x800098`，运行到该构建中 `op_helper.c:316` 的 `return retpc` 时 `priv=0`。客户机回到 `0x800098`，`a0=2`。 |
+
+宿主侧 `bt 4` 记录了两条调用栈。以下按执行方向排列，省略地址和参数。
+
+```text
+ecall: cpu_exec_setjmp → cpu_exec_loop → cpu_handle_exception → riscv_cpu_do_interrupt
+sret:  cpu_loop_exec_tb → cpu_tb_exec → code_gen_buffer → helper_sret
+```
+
+简短演示的 `short-demo-host.log`、`short-demo-guest.log` 和 `short-demo-qemu.log` 复核了同样的寄存器变化。演示版使用一次性断点 `tbreak`、`thbreak`，客户机用本地 `objdump` 定位 `sret`，直接运行到返回指令。宿主仍在 `helper_sret` 的返回语句处读取特权级，避免在演示时单步进入动态生成的代码。这些日志可核对实际命令、输出和调整后的调试流程，原始 AI 对话未随日志归档。
+
+#### QEMU 4.1.1 双 GDB 复测
 
 | 观察点 | 本次双 GDB 实测 |
 |---|---|
@@ -252,11 +272,27 @@ kernel panic at kern/process/proc.c:604:
 | 用例 | 验证内容 |
 |---|---|
 | `hello`、`testbss`、`pgdir` | 用户 ELF 启动、PID 与输出、BSS 清零、页表遍历 |
-| `badsegment`、`softint`、`faultread`、`faultreadkernel` | 用户异常终止以及非法地址或权限访问的拒绝 |
+| `softint`、`faultread`、`faultreadkernel` | 用户异常终止，以及对非法地址或跨权限读取的处理 |
+| `badsegment` | 用户程序调用 `panic` 后退出，内核回收进程 |
 | `divzero`、`badarg` | 指令级整数除零结果和非法用户参数的处理 |
 | `yield`、`exit`、`spin`、`forktest` | 让出 CPU、父子返回值与退出码、终止、批量回收 |
 
 ![make grade 的 13 项用例及总分 130 比 130](images/lab5-grade.jpg)
+
+### 原始评分与补充用例
+
+小组归档 `grade-verified.log` 记录了 2026-12-04 在独立副本中的评分结果。13 个用例的结果检查和输出检查均为 `OK`，总分为 `130/130`。以下用例可进一步核对异常路径、进程树和资源回收。
+
+| 原始日志 | 观察与结论 |
+|---|---|
+| `hello-verified.log` | PID 为 2 的用户程序输出 `hello pass.`，退出后通过内存回收检查。 |
+| `grade-divzero.log` | RISC-V 除零用例打印 `value is -1.`，对应改用 `divw` 后的验证结果。 |
+| `grade-faultread.log`、`grade-faultreadkernel.log` | 两个读取用例均记录 `cause=0x0d`，即读缺页异常。内核结束用户进程后通过内存回收检查。 |
+| `grade-testbss.log` | BSS 初值检查通过，随后用例主动越界写入，触发 `cause=0x0f` 的写缺页异常。它也解释了编译时出现的 `-Warray-bounds` 警告。 |
+| `grade-forktest.log`、`forktree-verified.log` | 批量创建用例打印 `forktest pass.`，多代进程树用例运行完毕。两次均打印 `init check memory pass.`。 |
+| `waitkill-verified.log` | 输出 `kill parent ok.` 和 `kill child1 ok.`，所有用户进程退出，内存回收检查通过。 |
+
+`grade-badsegment.log` 中的 `FAIL: T.T` 来自 `user/badsegment.c` 主动调用的 `panic`。该旧用例的 TSS 指令在 RISC-V 源码中已注释，评分脚本检查其启动和结束后的回收。日志末尾的 `all processes finished` 来自 `init_main` 的关机收尾。
 
 ## 六、实验总结与收获
 
